@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+**/__pycache__/
+data/local/
+data/raw/
+docs/contextforclaude.md
+frontend/web/node_modules/
+frontend/web/.next/
+frontend/web/.vercel/
+frontend/web/coverage/
+frontend/web/public/data/
