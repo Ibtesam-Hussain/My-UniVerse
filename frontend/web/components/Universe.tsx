@@ -28,6 +28,25 @@ function makeGlow() {
   return new THREE.CanvasTexture(c);
 }
 
+
+
+// helper function to make the space dust more realistic on zooming in 
+let _dot: THREE.CanvasTexture | null = null;
+function dotTex() {
+  if (_dot) return _dot;
+  const c = document.createElement("canvas");
+  c.width = c.height = 64;
+  const g = c.getContext("2d")!;
+  const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  gr.addColorStop(0, "rgba(255,255,255,1)");
+  gr.addColorStop(0.4, "rgba(255,255,255,0.6)");
+  gr.addColorStop(1, "rgba(255,255,255,0)");
+  g.fillStyle = gr;
+  g.fillRect(0, 0, 64, 64);
+  return (_dot = new THREE.CanvasTexture(c));
+}
+
+
 function Dust({ n, r, color }: { n: number; r: number; color: string }) {
   const ref = useRef<THREE.Points>(null);
   const geo = useMemo(() => {
@@ -46,33 +65,97 @@ function Dust({ n, r, color }: { n: number; r: number; color: string }) {
   useFrame((_, dt) => { if (ref.current) ref.current.rotation.y += dt * 0.15; });
   return (
     <points ref={ref} geometry={geo}>
-      <pointsMaterial color={color} size={0.7} sizeAttenuation transparent opacity={0.7}
-        depthWrite={false} blending={THREE.AdditiveBlending} />
+      <pointsMaterial map={dotTex()} alphaTest={0.01} color={color} size={0.7} sizeAttenuation
+      transparent opacity={0.7} depthWrite={false} blending={THREE.AdditiveBlending} />
     </points>
   );
 }
 
+
+const ARMS = 3, K = 1 / Math.tan((20 * Math.PI) / 180), R0 = 40;
+const armAngle = (j: number, r: number) =>
+  (j * 2 * Math.PI) / ARMS + K * Math.log(Math.max(r, R0) / R0);
+const gauss = () => (Math.random() + Math.random() + Math.random() - 1.5) * 2;
+
+const V = 0.9;                       // rotation speed (units/s). Lower = calmer
+const omega = (r: number) => V / Math.max(r, 40); // flat rotation curve, solid core
+
 function GalaxyDust() {
-  const geo = useMemo(() => {
-    const N = 7000, arms = 3, p = new Float32Array(N * 3);
-    for (let i = 0; i < N; i++) {
-      const t = Math.random(), rad = 40 + t * 380;
-      const ang = t * 5 + ((i % arms) / arms) * Math.PI * 2 + (Math.random() - 0.5) * 0.7;
-      p[i * 3] = Math.cos(ang) * rad;
-      p[i * 3 + 1] = Math.sin(ang) * rad;
-      p[i * 3 + 2] = (Math.random() - 0.5) * 24 * (1 - t * 0.6);
+  const { geo, rad, ang0 } = useMemo(() => {
+    const NB = 4500, ND = 20000, N = NB + ND;
+    const p = new Float32Array(N * 3), c = new Float32Array(N * 3);
+    const rad = new Float32Array(N), ang0 = new Float32Array(N);
+    const tmp = new THREE.Color();
+    const warm = new THREE.Color("#ffe3bd"), cool = new THREE.Color("#a9c6ff");
+
+    for (let i = 0; i < NB; i++) { // bulge
+      const x = gauss() * 26, y = gauss() * 26, z = gauss() * 16;
+      p.set([x, y, z], i * 3);
+      rad[i] = Math.hypot(x, y); ang0[i] = Math.atan2(y, x);
+      tmp.set("#ffd9a6").lerp(warm, Math.random());
+      c.set([tmp.r, tmp.g, tmp.b], i * 3);
+    }
+    for (let i = NB; i < N; i++) { // disk
+      let r: number;
+      do { r = -Math.log(1 - Math.random()) * 95; } while (r > 380);
+      const onArm = Math.random() < 0.72;
+      const a = onArm
+        ? armAngle(Math.floor(Math.random() * ARMS), r) + gauss() * Math.min(0.6, 22 / Math.max(r, 30))
+        : Math.random() * Math.PI * 2;
+      p.set([Math.cos(a) * r, Math.sin(a) * r, gauss() * (2.5 + r * 0.008)], i * 3);
+      rad[i] = r; ang0[i] = a;
+      tmp.copy(warm).lerp(cool, Math.min(1, r / 260));
+      if (onArm && r > 90 && Math.random() < 0.07) tmp.set("#ff7fb0");
+      c.set([tmp.r, tmp.g, tmp.b], i * 3);
     }
     const g = new THREE.BufferGeometry();
     g.setAttribute("position", new THREE.BufferAttribute(p, 3));
-    return g;
+    g.setAttribute("color", new THREE.BufferAttribute(c, 3));
+    return { geo: g, rad, ang0 };
   }, []);
+
+  useFrame(({ clock }) => {
+    const t = clock.getElapsedTime();
+    const attr = geo.getAttribute("position") as THREE.BufferAttribute;
+    const pos = attr.array as Float32Array;
+    for (let i = 0; i < rad.length; i++) {
+      const a = ang0[i] - omega(rad[i]) * t; // minus = trailing arms
+      pos[i * 3] = Math.cos(a) * rad[i];
+      pos[i * 3 + 1] = Math.sin(a) * rad[i];
+    }
+    attr.needsUpdate = true;
+  });
+
   return (
-    <points geometry={geo}>
-      <pointsMaterial color="#5f78d0" size={0.9} sizeAttenuation transparent opacity={0.3}
-        depthWrite={false} blending={THREE.AdditiveBlending} />
+    <points geometry={geo} frustumCulled={false}>
+      <pointsMaterial map={dotTex()} alphaTest={0.01} vertexColors size={1.4} sizeAttenuation
+        transparent opacity={0.8} depthWrite={false} blending={THREE.AdditiveBlending} />
     </points>
   );
 }
+
+
+function BlackHole({ glow }: { glow: THREE.Texture }) {
+  const ringColor = useMemo(() => new THREE.Color("#ffb066").multiplyScalar(2.5), []);
+  return (
+    <group>
+      <sprite scale={[60, 60, 1]}>
+        <spriteMaterial map={glow} color="#ff9a4d" transparent opacity={0.35}
+          depthWrite={false} blending={THREE.AdditiveBlending} />
+      </sprite>
+      <mesh>
+        <ringGeometry args={[4.2, 8.5, 96]} />
+        <meshBasicMaterial color={ringColor} toneMapped={false} transparent opacity={0.85}
+          side={THREE.DoubleSide} depthWrite={false} blending={THREE.AdditiveBlending} />
+      </mesh>
+      <mesh>
+        <sphereGeometry args={[3.6, 32, 32]} />
+        <meshBasicMaterial color="#000000" />
+      </mesh>
+    </group>
+  );
+}
+
 
 function HoverLabel({ name, position }: { name: string; position: [number, number, number] }) {
   const text = useRef<THREE.Mesh>(null);
@@ -165,22 +248,39 @@ function Links({ data, selected, hidden }: { data: UniverseData; selected: strin
   }, [data, selected, hidden]);
   return (
     <>
-      <lineSegments geometry={all}><lineBasicMaterial color="#7f93e6" transparent opacity={0.14} /></lineSegments>
+      <lineSegments geometry={all}><lineBasicMaterial color="#7f93e6" transparent opacity={0.05} /></lineSegments>
       <lineSegments geometry={hi}><lineBasicMaterial color="#ffffff" transparent opacity={0.8} /></lineSegments>
     </>
   );
 }
 
-const SPREAD = 2.6, FLAT = 0.3;
+const R = 280;
 
 export default function Universe({ data: raw }: { data: UniverseData }) {
-  const data = useMemo<UniverseData>(() => ({
-    ...raw,
-    stars: raw.stars.map((s) => ({
-      ...s,
-      pos: [s.pos[0] * SPREAD, s.pos[1] * SPREAD, s.pos[2] * SPREAD * FLAT] as [number, number, number],
-    })),
-  }), [raw]);
+  const data = useMemo<UniverseData>(() => {
+    const n = raw.stars.length;
+    const rank = new Map(
+      raw.stars
+        .map((s, i) => ({ i, r: Math.hypot(s.pos[0], s.pos[1]) }))
+        .sort((a, b) => a.r - b.r)
+        .map((o, k) => [o.i, k] as [number, number])
+    );
+    return {
+      ...raw,
+      stars: raw.stars.map((s, i) => {
+        const ang = Math.atan2(s.pos[1], s.pos[0]);
+        const r = 40 + R * Math.sqrt((rank.get(i)! + 0.5) / n);
+        let best = 0, bestD = Infinity;
+        for (let j = 0; j < ARMS; j++) {
+          let d = ang - armAngle(j, r);
+          d = Math.atan2(Math.sin(d), Math.cos(d)); // wrap to [-π, π]
+          if (Math.abs(d) < Math.abs(bestD)) { best = j; bestD = d; }
+        }
+        const a = armAngle(best, r) + bestD * 0.25; // keep 25% of the layout offset
+        return { ...s, pos: [Math.cos(a) * r, Math.sin(a) * r, s.pos[2] * 0.12] as [number, number, number] };
+      }),
+    };
+  }, [raw]);
   const glow = useMemo(() => makeGlow(), []);
   const [selected, setSelected] = useState<string | null>(null);
   const [hover, setHover] = useState<string | null>(null);
@@ -256,6 +356,7 @@ export default function Universe({ data: raw }: { data: UniverseData }) {
         <color attach="background" args={["#05070f"]} />
         <BgStars radius={900} depth={80} count={4000} factor={6} fade speed={0.5} />
         <GalaxyDust />
+        <BlackHole glow={glow} />
         <Links data={data} selected={selected} hidden={hidden} />
         {data.stars.filter((s) => !hidden.has(s.type)).map((s) => (
           <StarNode key={s.id} s={s} glow={glow}
@@ -265,7 +366,7 @@ export default function Universe({ data: raw }: { data: UniverseData }) {
         ))}
         <OrbitControls ref={controls} enableDamping autoRotate={!selected && !resettingRotation} autoRotateSpeed={0.25} />
         <EffectComposer>
-          <Bloom intensity={0.7} luminanceThreshold={0.35} mipmapBlur />
+          <Bloom intensity={0.8} luminanceThreshold={0.3} mipmapBlur />
         </EffectComposer>
       </Canvas>
 
