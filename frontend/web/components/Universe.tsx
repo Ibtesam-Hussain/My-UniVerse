@@ -6,6 +6,7 @@ import { useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import * as THREE from "three";
 import type { Star, UniverseData } from "@/lib/types";
 
+
 const TYPE_COLORS: Record<string, string> = {
   course: "#6fc3ff", faculty: "#a99bff", peer: "#7ee0a5", "third party": "#8d97b8",
   society: "#ff8fb1", office: "#ffd166", "accounts office": "#ffa94d",
@@ -69,6 +70,21 @@ function Dust({ n, r, color }: { n: number; r: number; color: string }) {
       transparent opacity={0.7} depthWrite={false} blending={THREE.AdditiveBlending} />
     </points>
   );
+}
+
+
+function FocusRig({ target }: { target: THREE.Vector3 | null }) {
+  const controls = useThree((s) => s.controls) as any;
+  const camera = useThree((s) => s.camera);
+  useFrame(() => {
+    if (!target || !controls) return;
+    controls.target.lerp(target, 0.08);
+    const dir = camera.position.clone().sub(controls.target).normalize();
+    const want = controls.target.clone().add(dir.multiplyScalar(40));
+    camera.position.lerp(want, 0.06);
+    controls.update();
+  });
+  return null;
 }
 
 
@@ -236,7 +252,8 @@ function Links({ data, selected, hidden }: { data: UniverseData; selected: strin
     for (const l of data.links) {
       const x = byId.get(l.source), y = byId.get(l.target);
       if (!x || !y || hidden.has(x.type) || hidden.has(y.type)) continue;
-      a.push(...x.pos, ...y.pos);
+      const d = Math.hypot(x.pos[0] - y.pos[0], x.pos[1] - y.pos[1], x.pos[2] - y.pos[2]);
+      if (d < 120) a.push(...x.pos, ...y.pos);
       if (selected && (l.source === selected || l.target === selected)) h.push(...x.pos, ...y.pos);
     }
     const mk = (pts: number[]) => {
@@ -293,6 +310,7 @@ export default function Universe({ data: raw }: { data: UniverseData }) {
 
   const byId = useMemo(() => new Map(data.stars.map((s) => [s.id, s])), [data]);
   const sel = selected ? byId.get(selected) ?? null : null;
+  const focus = useMemo(() => (sel ? new THREE.Vector3(...sel.pos) : null), [sel]);
   const detailsExpanded = sel !== null && expandedStar === sel.id;
   const subjectsExpanded = sel !== null && expandedSubjectsStar === sel.id;
   const recentWeeks = sel
@@ -322,10 +340,10 @@ export default function Universe({ data: raw }: { data: UniverseData }) {
     if (resetFrame.current !== null) cancelAnimationFrame(resetFrame.current);
     setResettingRotation(true);
 
-    const distance = control.getDistance();
+    const targetPosition = focus?.clone() ?? new THREE.Vector3(0, 0, 0);
+    const distance = focus ? 40 : control.getDistance();
     const startPosition = control.object.position.clone();
     const startTarget = control.target.clone();
-    const targetPosition = new THREE.Vector3(0, 0, 0);
     const endPosition = targetPosition.clone().addScaledVector(DEFAULT_VIEW_DIRECTION, distance);
     const duration = 700;
     let startTime: number | null = null;
@@ -357,6 +375,7 @@ export default function Universe({ data: raw }: { data: UniverseData }) {
         <BgStars radius={900} depth={80} count={4000} factor={6} fade speed={0.5} />
         <GalaxyDust />
         <BlackHole glow={glow} />
+        <FocusRig target={resettingRotation ? null : focus} />
         <Links data={data} selected={selected} hidden={hidden} />
         {data.stars.filter((s) => !hidden.has(s.type)).map((s) => (
           <StarNode key={s.id} s={s} glow={glow}
@@ -364,7 +383,19 @@ export default function Universe({ data: raw }: { data: UniverseData }) {
             label={s.id === hover}
             onSelect={setSelected} onHover={setHover} />
         ))}
-        <OrbitControls ref={controls} enableDamping autoRotate={!selected && !resettingRotation} autoRotateSpeed={0.25} />
+        <OrbitControls
+          ref={controls}
+          makeDefault
+          enableDamping
+          dampingFactor={0.08}
+          zoomToCursor
+          screenSpacePanning
+          minDistance={5}
+          maxDistance={900}
+          zoomSpeed={1.2}
+          autoRotate={!selected}
+          autoRotateSpeed={0.25}
+        />
         <EffectComposer>
           <Bloom intensity={0.8} luminanceThreshold={0.3} mipmapBlur />
         </EffectComposer>
