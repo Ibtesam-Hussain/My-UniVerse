@@ -213,18 +213,24 @@ function HoverLabel({ name, position }: { name: string; position: [number, numbe
 const radiusOf = (s: Star) => 0.35 + Math.sqrt(s.total) * 0.045;
 
 function StarNode(p: {
-  s: Star; active: boolean; label: boolean; glow: THREE.Texture;
+  s: Star; active: boolean; label: boolean; glow: THREE.Texture; count: number;
   onSelect: (id: string) => void; onHover: (id: string | null) => void;
 }) {
   const { s } = p;
   const hex = colorOf(s.type);
-  const r = radiusOf(s);
+  const r = 0.35 + Math.sqrt(p.count) * 0.045;
+  const ref = useRef<THREE.Group>(null);
+  const grow = useRef(0);
+  useFrame(() => {
+    grow.current += (1 - grow.current) * 0.1;
+    ref.current?.scale.setScalar(grow.current);
+  });
   const core = useMemo(
     () => new THREE.Color(hex).multiplyScalar(p.active ? 3 : 2),
     [hex, p.active]
   );
   return (
-    <group position={s.pos}>
+    <group ref={ref} position={s.pos}>
       <sprite scale={[r * (p.active ? 14 : 10), r * (p.active ? 14 : 10), 1]}>
         <spriteMaterial map={p.glow} color={hex} transparent opacity={0.9}
           depthWrite={false} blending={THREE.AdditiveBlending} />
@@ -237,7 +243,7 @@ function StarNode(p: {
         <sphereGeometry args={[r, 16, 16]} />
         <meshBasicMaterial color={core} toneMapped={false} />
       </mesh>
-      <Dust n={Math.min(60, 8 + Math.floor(Math.sqrt(s.total)))} r={r} color={hex} />
+      <Dust n={Math.min(60, 8 + Math.floor(Math.sqrt(p.count)))} r={r} color={hex} />
       {p.label && (
         <HoverLabel name={s.name} position={[0, r + 3, 0]} />
       )}
@@ -245,16 +251,18 @@ function StarNode(p: {
   );
 }
 
-function Links({ data, selected, hidden }: { data: UniverseData; selected: string | null; hidden: Set<string> }) {
+const MAX_LINK = 120; // longest link drawn in the faint background layer
+
+function Links({ data, selected, visible }: { data: UniverseData; selected: string | null; visible: Set<string> }) {
   const { all, hi } = useMemo(() => {
     const byId = new Map(data.stars.map((s) => [s.id, s]));
     const a: number[] = [], h: number[] = [];
     for (const l of data.links) {
       const x = byId.get(l.source), y = byId.get(l.target);
-      if (!x || !y || hidden.has(x.type) || hidden.has(y.type)) continue;
+      if (!x || !y || !visible.has(x.id) || !visible.has(y.id)) continue;
       const d = Math.hypot(x.pos[0] - y.pos[0], x.pos[1] - y.pos[1], x.pos[2] - y.pos[2]);
-      if (d < 120) a.push(...x.pos, ...y.pos);
-      if (selected && (l.source === selected || l.target === selected)) h.push(...x.pos, ...y.pos);
+      if (d < MAX_LINK) a.push(...x.pos, ...y.pos);                 // faint layer: short links only
+      if (selected && (l.source === selected || l.target === selected)) h.push(...x.pos, ...y.pos); // highlight: any length
     }
     const mk = (pts: number[]) => {
       const g = new THREE.BufferGeometry();
@@ -262,16 +270,207 @@ function Links({ data, selected, hidden }: { data: UniverseData; selected: strin
       return g;
     };
     return { all: mk(a), hi: mk(h) };
-  }, [data, selected, hidden]);
+  }, [data, selected, visible]);
+
   return (
     <>
-      <lineSegments geometry={all}><lineBasicMaterial color="#7f93e6" transparent opacity={0.05} /></lineSegments>
+      <lineSegments geometry={all}><lineBasicMaterial color="#7f93e6" transparent opacity={0.08} /></lineSegments>
       <lineSegments geometry={hi}><lineBasicMaterial color="#ffffff" transparent opacity={0.8} /></lineSegments>
     </>
   );
 }
 
 const R = 280;
+
+function formatGap(h: number | null): string {
+  if (h === null) return "n/a";
+  if (h < 1) return "<1 h";
+  if (h < 48) return `${h.toFixed(1)} h`;
+  return `${(h / 24).toFixed(1)} d`;
+}
+
+// Zero-filled weekly series from week_range[0] to week_range[1], stepping 7 days (UTC).
+function buildWeekly(weekly: Record<string, number>, range: [string, string]): { week: string; n: number }[] {
+  const out: { week: string; n: number }[] = [];
+  const end = new Date(range[1] + "T00:00:00Z").getTime();
+  for (let t = new Date(range[0] + "T00:00:00Z").getTime(); t <= end; t += 7 * 86400000) {
+    const key = new Date(t).toISOString().slice(0, 10);
+    out.push({ week: key, n: weekly[key] ?? 0 });
+  }
+  return out;
+}
+
+function Sparkline({ values, color }: { values: number[]; color: string }) {
+  const w = 248, h = 44, max = Math.max(1, ...values);
+  const pts = values
+    .map((v, i) => `${(i / Math.max(1, values.length - 1)) * w},${h - 2 - (v / max) * (h - 6)}`)
+    .join(" ");
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} className="h-11 w-full" preserveAspectRatio="none" role="img" aria-label="Weekly emails">
+      <polyline points={pts} fill="none" stroke={color} strokeWidth={1.2} vectorEffect="non-scaling-stroke" />
+    </svg>
+  );
+}
+
+function SemesterBars(p: { values: number[]; labels: string[]; busiest: number; upto: number; color: string }) {
+  const w = 248, h = 56, max = Math.max(1, ...p.values), bw = w / p.values.length;
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} className="h-14 w-full" role="img" aria-label="Emails per semester">
+      {p.values.map((v, i) => {
+        const bh = (v / max) * (h - 4);
+        return (
+          <rect key={i} x={i * bw + 1.5} y={h - bh} width={bw - 3} height={Math.max(bh, v > 0 ? 1.5 : 0)} rx={1.5}
+            fill={p.color} opacity={i > p.upto ? 0.18 : i === p.busiest ? 1 : 0.6}>
+            <title>{`${p.labels[i]}: ${v}`}</title>
+          </rect>
+        );
+      })}
+    </svg>
+  );
+}
+
+type WrappedStats = {
+  totalEmails: number;
+  activeStars: number;
+  busiestSemester: { label: string; n: number };
+  quietestSemester: { label: string; n: number };
+  busiestWeek: { week: string; n: number };
+  topByType: { type: string; star: Star }[];
+  topStars: Star[];
+  longestActive: Star;
+  fastestReply: Star | null;
+  typeShare: { type: string; n: number }[];
+};
+
+function computeWrapped(data: UniverseData): WrappedStats {
+  const perSem = data.semesters.map((_, i) => data.stars.reduce((a, s) => a + (s.per_semester[i] ?? 0), 0));
+  const maxI = perSem.indexOf(Math.max(...perSem));
+  // quietest = lowest FULL semester (ignore semesters marked partial)
+  const fullIdx = data.semesters.map((s, i) => (s.partial ? -1 : i)).filter((i) => i >= 0);
+  const minI = fullIdx.reduce((best, i) => (perSem[i] < perSem[best] ? i : best), fullIdx[0] ?? 0);
+
+  const weekTotals = new Map<string, number>();
+  for (const s of data.stars) for (const [w, n] of Object.entries(s.weekly)) weekTotals.set(w, (weekTotals.get(w) ?? 0) + n);
+  let bestWeek = { week: data.week_range[0], n: 0 };
+  for (const [week, n] of weekTotals) if (n > bestWeek.n) bestWeek = { week, n };
+
+  // personal and third-party senders are not competitors for "top" awards
+  const ranked = data.stars.filter((s) => !["personal", "third party"].includes(norm(s.type)));
+  const topByType = ["course", "society", "office"]
+    .map((t) => ({ type: t, star: ranked.filter((s) => norm(s.type) === t).sort((a, b) => b.total - a.total)[0] }))
+    .filter((x): x is { type: string; star: Star } => Boolean(x.star));
+
+  const byType = new Map<string, number>();
+  for (const s of data.stars) byType.set(norm(s.type), (byType.get(norm(s.type)) ?? 0) + s.total);
+
+  const replyPool = data.stars.filter((s) => s.reply_gap_hours_median !== null && s.total >= 20);
+
+  return {
+    totalEmails: data.stars.reduce((a, s) => a + s.total, 0),
+    activeStars: data.stars.length,
+    busiestSemester: { label: data.semesters[maxI]?.label ?? "", n: perSem[maxI] ?? 0 },
+    quietestSemester: { label: data.semesters[minI]?.label ?? "", n: perSem[minI] ?? 0 },
+    busiestWeek: bestWeek,
+    topByType,
+    topStars: [...ranked].sort((a, b) => b.total - a.total).slice(0, 5),
+    longestActive: [...data.stars].sort((a, b) => b.active_weeks - a.active_weeks)[0]!,
+    fastestReply: replyPool.sort((a, b) => a.reply_gap_hours_median! - b.reply_gap_hours_median!)[0] ?? null,
+    typeShare: [...byType.entries()].map(([type, n]) => ({ type, n })).sort((a, b) => b.n - a.n),
+  };
+}
+
+function WrappedModal(p: { data: UniverseData; onClose: () => void; onPick: (id: string) => void }) {
+  const w = useMemo(() => computeWrapped(p.data), [p.data]);
+  const maxTop = Math.max(1, ...w.topStars.map((s) => s.total));
+  const totalShare = Math.max(1, w.typeShare.reduce((a, x) => a + x.n, 0));
+  const card = "rounded-xl border border-slate-700 bg-slate-800/60 p-4";
+  const label = "text-xs uppercase tracking-wide text-slate-400";
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={p.onClose} role="dialog" aria-modal="true" aria-label="Wrapped">
+      <div className="max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-slate-600 bg-[#0b1026] p-6 text-[#e8ecff]" onClick={(e) => e.stopPropagation()}>
+        <div className="mb-4 flex items-start justify-between">
+          <div>
+            <h2 className="text-2xl font-bold">Your Wrapped</h2>
+            <p className="text-sm text-slate-400">
+              {p.data.semesters[0]?.label} to {p.data.semesters[p.data.semesters.length - 1]?.label}
+            </p>
+          </div>
+          <button className="rounded-md border border-slate-600 px-3 py-1 text-sm" onClick={p.onClose}>Close</button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className={card}><div className={label}>Emails</div><div className="text-3xl font-bold">{w.totalEmails.toLocaleString()}</div></div>
+          <div className={card}><div className={label}>Stars</div><div className="text-3xl font-bold">{w.activeStars}</div></div>
+          <div className={card}>
+            <div className={label}>Busiest week</div>
+            <div className="text-xl font-bold">{w.busiestWeek.n} emails</div>
+            <div className="text-xs text-slate-400">week of {w.busiestWeek.week}</div>
+          </div>
+        </div>
+
+        <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className={card}>
+            <div className={label}>Most chaotic semester</div>
+            <div className="text-xl font-bold">{w.busiestSemester.label}</div>
+            <div className="text-xs text-slate-400">{w.busiestSemester.n.toLocaleString()} emails</div>
+          </div>
+          <div className={card}>
+            <div className={label}>Calmest full semester</div>
+            <div className="text-xl font-bold">{w.quietestSemester.label}</div>
+            <div className="text-xs text-slate-400">{w.quietestSemester.n.toLocaleString()} emails</div>
+          </div>
+        </div>
+
+        <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+          {w.topByType.map(({ type, star }) => (
+            <button key={type} className={`${card} text-left hover:border-slate-400`} onClick={() => p.onPick(star.id)}>
+              <div className={label}>{type === "course" ? "Busiest course" : type === "society" ? "Loudest society" : "Chattiest office"}</div>
+              <div className="truncate text-lg font-bold" style={{ color: colorOf(star.type) }}>{star.name}</div>
+              <div className="text-xs text-slate-400">{star.total.toLocaleString()} emails</div>
+            </button>
+          ))}
+        </div>
+
+        <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <button className={`${card} text-left hover:border-slate-400`} onClick={() => p.onPick(w.longestActive.id)}>
+            <div className={label}>Longest-running star</div>
+            <div className="truncate text-lg font-bold">{w.longestActive.name}</div>
+            <div className="text-xs text-slate-400">active in {w.longestActive.active_weeks} weeks</div>
+          </button>
+          {w.fastestReply && (
+            <button className={`${card} text-left hover:border-slate-400`} onClick={() => p.onPick(w.fastestReply!.id)}>
+              <div className={label}>Fastest follow-up (approx.)</div>
+              <div className="truncate text-lg font-bold">{w.fastestReply.name}</div>
+              <div className="text-xs text-slate-400">{formatGap(w.fastestReply.reply_gap_hours_median)} median gap</div>
+            </button>
+          )}
+        </div>
+
+        <div className={`${card} mt-3`}>
+          <div className={`${label} mb-2`}>Top 5 stars</div>
+          {w.topStars.map((s) => (
+            <button key={s.id} className="mb-1.5 block w-full text-left" onClick={() => p.onPick(s.id)}>
+              <div className="flex justify-between text-sm"><span className="truncate">{s.name}</span><span className="text-slate-400">{s.total.toLocaleString()}</span></div>
+              <div className="h-1.5 rounded bg-slate-700"><div className="h-1.5 rounded" style={{ width: `${(s.total / maxTop) * 100}%`, background: colorOf(s.type) }} /></div>
+            </button>
+          ))}
+        </div>
+
+        <div className={`${card} mt-3`}>
+          <div className={`${label} mb-2`}>Where your email comes from</div>
+          <div className="flex h-3 overflow-hidden rounded">
+            {w.typeShare.map((x) => <div key={x.type} title={`${x.type}: ${x.n}`} style={{ width: `${(x.n / totalShare) * 100}%`, background: colorOf(x.type) }} />)}
+          </div>
+          <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-300">
+            {w.typeShare.map((x) => (
+              <span key={x.type}><span className="mr-1 inline-block h-2 w-2 rounded-full" style={{ background: colorOf(x.type) }} />{x.type} {Math.round((x.n / totalShare) * 100)}%</span>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export default function Universe({ data: raw }: { data: UniverseData }) {
   const data = useMemo<UniverseData>(() => {
@@ -305,17 +504,31 @@ export default function Universe({ data: raw }: { data: UniverseData }) {
   const [expandedStar, setExpandedStar] = useState<string | null>(null);
   const [expandedSubjectsStar, setExpandedSubjectsStar] = useState<string | null>(null);
   const [resettingRotation, setResettingRotation] = useState(false);
+  const [sem, setSem] = useState(raw.semesters.length - 1);
+  const [playing, setPlaying] = useState(false);
+  const [showWrapped, setShowWrapped] = useState(false);
   const controls = useRef<ComponentRef<typeof OrbitControls>>(null);
   const resetFrame = useRef<number | null>(null);
 
   const byId = useMemo(() => new Map(data.stars.map((s) => [s.id, s])), [data]);
-  const sel = selected ? byId.get(selected) ?? null : null;
+  const counts = useMemo(
+    () => new Map(data.stars.map((s) => [s.id, s.per_semester.slice(0, sem + 1).reduce((a, b) => a + b, 0)])),
+    [data, sem]
+  );
+  const shown = useMemo(
+    () => data.stars.filter((s) => (counts.get(s.id) ?? 0) > 0 && !hidden.has(s.type)),
+    [data, counts, hidden]
+  );
+  const visible = useMemo(() => new Set(shown.map((s) => s.id)), [shown]);
+  const totalMails = useMemo(() => [...counts.values()].reduce((a, b) => a + b, 0), [counts]);
+  const sel = selected && visible.has(selected) ? byId.get(selected) ?? null : null;
   const focus = useMemo(() => (sel ? new THREE.Vector3(...sel.pos) : null), [sel]);
   const detailsExpanded = sel !== null && expandedStar === sel.id;
   const subjectsExpanded = sel !== null && expandedSubjectsStar === sel.id;
   const recentWeeks = sel
     ? Object.entries(sel.weekly).sort(([a], [b]) => a.localeCompare(b)).slice(-12)
     : [];
+  const weeklySeries = useMemo(() => (sel ? buildWeekly(sel.weekly, data.week_range) : []), [sel, data.week_range]);
   const related = useMemo(() => {
     if (!sel) return [];
     return data.links
@@ -332,6 +545,22 @@ export default function Universe({ data: raw }: { data: UniverseData }) {
   useEffect(() => () => {
     if (resetFrame.current !== null) cancelAnimationFrame(resetFrame.current);
   }, []);
+
+  useEffect(() => {
+    if (!playing) return;
+    const t = setInterval(() => setSem((s) => {
+      if (s >= data.semesters.length - 1) { setPlaying(false); return s; }
+      return s + 1;
+    }), 1200);
+    return () => clearInterval(t);
+  }, [playing, data.semesters.length]);
+
+  useEffect(() => {
+    if (!showWrapped) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setShowWrapped(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showWrapped]);
 
   const resetRotation = () => {
     const control = controls.current;
@@ -376,9 +605,9 @@ export default function Universe({ data: raw }: { data: UniverseData }) {
         <GalaxyDust />
         <BlackHole glow={glow} />
         <FocusRig target={resettingRotation ? null : focus} />
-        <Links data={data} selected={selected} hidden={hidden} />
-        {data.stars.filter((s) => !hidden.has(s.type)).map((s) => (
-          <StarNode key={s.id} s={s} glow={glow}
+        <Links data={data} selected={selected} visible={visible} />
+        {shown.map((s) => (
+          <StarNode key={s.id} s={s} glow={glow} count={counts.get(s.id)!}
             active={s.id === selected || s.id === hover}
             label={s.id === hover}
             onSelect={setSelected} onHover={setHover} />
@@ -403,7 +632,9 @@ export default function Universe({ data: raw }: { data: UniverseData }) {
 
       <div className="pointer-events-none absolute left-4 top-3">
         <h1 className="text-xl font-bold">My UniVerse</h1>
-        <p className="text-sm text-slate-400">{data.stars.length} stars · {data.links.length} links</p>
+        <p className="text-sm text-slate-400">
+          {data.semesters[sem].label}{data.semesters[sem].partial ? " (partial)" : ""} · {totalMails.toLocaleString()} emails · {shown.length} stars lit
+        </p>
       </div>
 
       <button
@@ -412,6 +643,13 @@ export default function Universe({ data: raw }: { data: UniverseData }) {
         className="absolute left-4 top-20 rounded-full border border-slate-600 bg-slate-900/80 px-3 py-1 text-xs text-slate-200 hover:bg-slate-800"
       >
         Reset rotation
+      </button>
+      <button
+        type="button"
+        onClick={() => setShowWrapped(true)}
+        className="absolute left-36 top-20 rounded-full border border-slate-600 bg-slate-900/80 px-3 py-1 text-xs text-slate-200 hover:bg-slate-800"
+      >
+        Wrapped
       </button>
 
       <div className="absolute bottom-4 left-4 flex max-w-[60vw] flex-wrap gap-2">
@@ -427,28 +665,117 @@ export default function Universe({ data: raw }: { data: UniverseData }) {
         ))}
       </div>
 
+      <div className="absolute left-1/2 top-4 flex w-[min(640px,90vw)] -translate-x-1/2 items-center gap-3 rounded-xl border border-slate-700 bg-slate-900/85 px-4 py-2">
+        <button
+          className="rounded-md border border-slate-600 px-3 py-1 text-sm"
+          onClick={() => {
+            if (sem >= data.semesters.length - 1) setSem(0);
+            setPlaying((p) => !p);
+          }}
+        >
+          {playing ? "Pause" : "Play"}
+        </button>
+        <input
+          type="range" min={0} max={data.semesters.length - 1} value={sem}
+          onChange={(e) => { setPlaying(false); setSem(+e.target.value); }}
+          className="flex-1"
+        />
+        <span className="w-28 text-right text-sm">{data.semesters[sem].label}</span>
+      </div>
+
       {sel && (
-        <aside className="absolute right-4 top-4 max-h-[calc(100vh-2rem)] w-72 overflow-y-auto rounded-xl border border-slate-700 bg-slate-900/90 p-4 text-sm">
+        <aside className="absolute right-4 top-4 w-80 max-h-[calc(100vh-2rem)] overflow-y-auto rounded-xl border border-slate-700 bg-slate-900/90 p-4 text-sm">
           <div className="flex items-start justify-between gap-3">
-            <h2 className="text-base font-semibold" style={{ color: colorOf(sel.type) }}>{sel.name}</h2>
+            <div className="min-w-0">
+              <h2 className="truncate text-base font-semibold" style={{ color: colorOf(sel.type) }}>{sel.name}</h2>
+              <span className="mt-1 inline-block rounded-full border border-slate-700 px-2 py-0.5 text-xs text-slate-300">
+                {sel.type}
+              </span>
+            </div>
             <button
               type="button"
-              aria-expanded={detailsExpanded}
-              onClick={() => setExpandedStar(detailsExpanded ? null : sel.id)}
-              className="shrink-0 text-xs text-slate-300 underline underline-offset-2 hover:text-white"
+              aria-label="Close star profile"
+              onClick={() => setSelected(null)}
+              className="shrink-0 rounded px-2 text-lg leading-none text-slate-400 hover:bg-slate-800 hover:text-white"
             >
-              {detailsExpanded ? "Show less" : "See more"}
+              ×
             </button>
           </div>
-          <p className="text-slate-400">{sel.type} · {sel.total} emails · {sel.active_weeks} active weeks</p>
-          <p className="mt-1 text-slate-400">{sel.first_seen} → {sel.last_seen}</p>
-          <p className="mt-1 text-slate-400">
-            Busiest: {data.semesters[sel.busiest_semester]?.label} ({sel.per_semester[sel.busiest_semester]})
-          </p>
+
+          <div className="mt-4 grid grid-cols-2 gap-2">
+            <div className="rounded-lg border border-slate-700/80 p-2">
+              <p className="text-xs text-slate-500">Emails</p>
+              <p className="mt-1 font-semibold">{sel.total.toLocaleString()}</p>
+            </div>
+            <div className="rounded-lg border border-slate-700/80 p-2">
+              <p className="text-xs text-slate-500">Active weeks</p>
+              <p className="mt-1 font-semibold">{sel.active_weeks}</p>
+            </div>
+            <div className="rounded-lg border border-slate-700/80 p-2">
+              <p className="text-xs text-slate-500">Senders</p>
+              <p className="mt-1 font-semibold">{sel.sender_count}</p>
+            </div>
+            <div className="rounded-lg border border-slate-700/80 p-2">
+              <p className="text-xs text-slate-500">Reply time <span className="text-slate-600">approx.</span></p>
+              <p className="mt-1 font-semibold">{formatGap(sel.reply_gap_hours_median)}</p>
+            </div>
+          </div>
+          <p className="mt-2 text-xs text-slate-500">{sel.first_seen} → {sel.last_seen}</p>
+
+          <section className="mt-4 border-t border-slate-700 pt-3">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">Per semester</h3>
+            <div className="mt-2">
+              <SemesterBars
+                values={sel.per_semester}
+                labels={data.semesters.map((s) => s.label)}
+                busiest={sel.busiest_semester}
+                upto={sem}
+                color={colorOf(sel.type)}
+              />
+            </div>
+            <p className="text-xs text-slate-500">
+              Busiest: {data.semesters[sel.busiest_semester]?.label} ({sel.per_semester[sel.busiest_semester]})
+            </p>
+          </section>
+
+          <section className="mt-4 border-t border-slate-700 pt-3">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">Weekly activity</h3>
+            <div className="mt-2">
+              <Sparkline values={weeklySeries.map((x) => x.n)} color={colorOf(sel.type)} />
+            </div>
+            <div className="flex justify-between text-xs text-slate-500">
+              <span>{weeklySeries[0]?.week}</span>
+              <span>{weeklySeries[weeklySeries.length - 1]?.week}</span>
+            </div>
+          </section>
+
+          {sel.names_used.length > 0 && (
+            <section className="mt-4 border-t border-slate-700 pt-3">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">Names used</h3>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {(detailsExpanded ? sel.names_used : sel.names_used.slice(0, 4)).map((name) => (
+                  <span key={name} className="max-w-full truncate rounded-full bg-slate-800 px-2 py-1 text-xs text-slate-300">
+                    {name}
+                  </span>
+                ))}
+                {sel.names_used.length > 4 && (
+                  <button
+                    type="button"
+                    aria-expanded={detailsExpanded}
+                    onClick={() => setExpandedStar(detailsExpanded ? null : sel.id)}
+                    className="rounded-full px-2 py-1 text-xs text-slate-300 hover:bg-slate-800"
+                  >
+                    {detailsExpanded ? "Show less" : `+${sel.names_used.length - 4} more`}
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
+
           {sel.top_subjects.length > 0 && (
-            <>
-              <div className="mt-3 flex items-center justify-between gap-2">
-                <h3 className="text-xs uppercase text-slate-500">Top subjects</h3>
+            <section className="mt-4 border-t border-slate-700 pt-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">Top subjects</h3>
                 {sel.top_subjects.length > 3 && (
                   <button
                     type="button"
@@ -460,66 +787,65 @@ export default function Universe({ data: raw }: { data: UniverseData }) {
                   </button>
                 )}
               </div>
-              <ul>
+              <ul className="mt-2 space-y-1">
                 {(subjectsExpanded ? sel.top_subjects : sel.top_subjects.slice(0, 3)).map((x) => (
-                  <li key={x.subject} className="whitespace-normal break-words">
-                    {x.subject} <span className="text-slate-500">({x.count})</span>
+                  <li key={x.subject} className="flex min-w-0 items-center gap-1 text-slate-300">
+                    <span className="truncate">{x.subject}</span>
+                    <span className="shrink-0 text-slate-500">· {x.count}</span>
                   </li>
                 ))}
               </ul>
-            </>
+            </section>
           )}
-          {detailsExpanded && (
-            <div className="mt-3 space-y-3 border-t border-slate-700 pt-3">
-              <div>
-                <h3 className="text-xs uppercase text-slate-500">Activity details</h3>
-                <p className="mt-1 text-slate-400">Senders: {sel.sender_count}</p>
-                <p className="text-slate-400">
-                  Typical reply gap: {sel.reply_gap_hours_median === null
-                    ? "Unavailable"
-                    : `${sel.reply_gap_hours_median.toFixed(1)} hours`}
-                </p>
-              </div>
-              {sel.names_used.length > 0 && (
-                <div>
-                  <h3 className="text-xs uppercase text-slate-500">Names used</h3>
-                  <ul className="mt-1 text-slate-400">
-                    {sel.names_used.map((name) => <li key={name}>{name}</li>)}
-                  </ul>
-                </div>
-              )}
-              <div>
-                <h3 className="text-xs uppercase text-slate-500">Semester activity</h3>
-                <ul className="mt-1 text-slate-400">
-                  {data.semesters.map((semester, index) => ({
-                    semester,
-                    count: sel.per_semester[index] ?? 0,
-                  })).filter(({ count }) => count > 0).map(({ semester, count }) => (
-                    <li key={semester.id}>{semester.label}: {count}</li>
-                  ))}
-                </ul>
-              </div>
-              {recentWeeks.length > 0 && (
-                <div>
-                  <h3 className="text-xs uppercase text-slate-500">Recent weekly activity</h3>
-                  <ul className="mt-1 text-slate-400">
-                    {recentWeeks.map(([week, count]) => <li key={week}>{week}: {count}</li>)}
-                  </ul>
-                </div>
-              )}
-            </div>
-          )}
+
           {related.length > 0 && (
-            <>
-              <h3 className="mt-3 text-xs uppercase text-slate-500">Related</h3>
-              <ul>
+            <section className="mt-4 border-t border-slate-700 pt-3">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">Related stars</h3>
+              <ul className="mt-2 space-y-1">
                 {related.map((r) => (
-                  <li key={r.id}><button className="underline-offset-2 hover:underline" onClick={() => setSelected(r.id)}>{r.name}</button></li>
+                  <li key={r.id}>
+                    <button
+                      type="button"
+                      onClick={() => setSelected(r.id)}
+                      className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-slate-300 hover:bg-slate-800 hover:text-white"
+                    >
+                      <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: colorOf(r.type) }} />
+                      <span className="truncate">{r.name}</span>
+                    </button>
+                  </li>
                 ))}
               </ul>
-            </>
+            </section>
           )}
+
+          <section className="mt-4 border-t border-slate-700 pt-3">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">Insights (coming soon)</h3>
+            <div className="mt-2 space-y-1.5">
+              {["Unusual weeks", "Next contact window", "Usually follows"].map((label) => (
+                <div key={label} className="flex items-center justify-between gap-2 rounded border border-slate-700/80 px-2 py-1.5">
+                  <span>{label}</span>
+                  <span className="text-xs text-slate-500">Not computed yet</span>
+                </div>
+              ))}
+            </div>
+            <p className="mt-2 text-xs text-slate-500">
+              Predictions will show confidence and supporting emails.
+            </p>
+          </section>
         </aside>
+      )}
+      {showWrapped && (
+        <WrappedModal
+          data={data}
+          onClose={() => setShowWrapped(false)}
+          onPick={(id) => {
+            // picking a star from the recap: jump the timeline to the latest semester so the star is visible, select it, and close
+            setSem(data.semesters.length - 1);
+            setPlaying(false);
+            setSelected(id);
+            setShowWrapped(false);
+          }}
+        />
       )}
     </div>
   );
